@@ -1,0 +1,84 @@
+name: TestFlight
+on:
+  schedule:
+    - cron: "47 22 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main' && vars.TESTFLIGHT_ENABLED == 'true'
+    permissions:
+      contents: write
+    runs-on: [self-hosted, macOS, ARM64, testflight, ephemeral-signing]
+    environment: testflight
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        platform: [macOS]
+    steps:
+      - name: Check this main revision
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before archive"; exit 1; }
+          # Recovery can leave either tag behind. Never infer completion from a prefix.
+          tag_state() {
+            local ref="tags/testflight-$1/$PLATFORM/$GITHUB_SHA"
+            gh api "$api/git/matching-refs/$ref" --jq "
+              [.[] | select(.ref == \"refs/$ref\")] |
+              if length == 0 then \"absent\"
+              elif length == 1 and .[0].object.type == \"commit\" and .[0].object.sha == \"$GITHUB_SHA\" then \"present\"
+              else \"invalid\" end"
+          }
+          claimed=$(tag_state upload)
+          exported=$(tag_state exported)
+          case "$claimed/$exported" in
+            absent/absent) echo "upload=true" >> "$GITHUB_OUTPUT" ;;
+            present/present) echo "::notice::Export already succeeded for this revision." ;;
+            *) echo "::error::Inconsistent tags ($claimed/$exported). Inspect Apple and .github/release/README.md before recovery."; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.check.outputs.upload == 'true'
+        with:
+          persist-credentials: false
+      - name: Archive and upload internal build
+        id: signing
+        if: steps.check.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT: PasteClean.xcodeproj
+          SCHEME: PasteClean
+          BUNDLE_ID: me.gorani.PasteClean
+          PLATFORM: ${{ matrix.platform }}
+          ASC_KEY_ID: ${{ secrets.TF_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TF_ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.TF_ASC_KEY_P8_BASE64 }}
+          CI_KEYCHAIN_PASSWORD: ${{ secrets.TF_CI_KEYCHAIN_PASSWORD }}
+        run: bash .github/release/upload.sh
+      - name: Lock signing keychain after interruption
+        if: always() && steps.signing.outcome != 'skipped' && steps.check.outputs.upload == 'true'
+        shell: bash
+        run: security lock-keychain "$HOME/Library/Keychains/ci-signing.keychain-db"
+      - name: Remove signing files after interruption
+        if: always() && steps.signing.outputs.temp_name != ''
+        shell: bash
+        env:
+          TEMP_NAME: ${{ steps.signing.outputs.temp_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TEMP_NAME" =~ ^testflight\.[a-zA-Z0-9]{6}$ ]] || exit 1
+          rm -rf -- "${RUNNER_TEMP:?}/$TEMP_NAME"
