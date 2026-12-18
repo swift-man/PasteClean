@@ -1,14 +1,20 @@
 #!/bin/bash
-# Only called from the protected main release job, after claiming this platform and SHA.
+# Only called from the protected main release job.
 set -euo pipefail
 umask 077
-[[ "$GITHUB_REF" == refs/heads/main && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+token="${GH_TOKEN:?}"
+unset GH_TOKEN
+[[ "$GITHUB_REF" == refs/heads/main && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo "Invalid release checkout" >&2; exit 1; }
 work=$(mktemp -d "${RUNNER_TEMP:?}/testflight.XXXXXX")
 keychain="$HOME/Library/Keychains/ci-signing.keychain-db"
 unlocked=false
 cleanup() {
-  rm -rf "$work"
-  if "$unlocked"; then security lock-keychain "$keychain"; fi
+  local result=$?
+  if "$unlocked"; then
+    security lock-keychain "$keychain" || { echo "::error::Keychain lock failed"; result=1; }
+  fi
+  rm -rf "$work" || { echo "::error::Temporary file cleanup failed"; result=1; }
+  exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
@@ -25,5 +31,12 @@ xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
   -archivePath "$work/App.xcarchive" "${auth[@]}" archive
 actual=$(plutil -extract ApplicationProperties.CFBundleIdentifier raw -o - "$work/App.xcarchive/Info.plist")
 [[ "$actual" == "$BUNDLE_ID" ]] || { echo "::error::Unexpected bundle ID"; exit 1; }
+api="repos/$GITHUB_REPOSITORY"
+head=$(GH_TOKEN="$token" gh api "$api/git/ref/heads/main" --jq .object.sha)
+[[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before export"; exit 1; }
+GH_TOKEN="$token" gh api --method POST "$api/git/refs" \
+  -f ref="refs/tags/testflight-upload/$PLATFORM/$GITHUB_SHA" -f sha="$GITHUB_SHA" --silent
 PATH="/usr/bin:/bin:$PATH" xcodebuild -exportArchive -archivePath "$work/App.xcarchive" \
   -exportPath "$work/export" -exportOptionsPlist .github/release/ExportOptions.plist "${auth[@]}"
+GH_TOKEN="$token" gh api --method POST "$api/git/refs" \
+  -f ref="refs/tags/testflight-exported/$PLATFORM/$GITHUB_SHA" -f sha="$GITHUB_SHA" --silent

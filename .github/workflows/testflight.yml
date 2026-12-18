@@ -15,9 +15,11 @@ jobs:
     if: github.ref == 'refs/heads/main' && vars.TESTFLIGHT_ENABLED == 'true'
     permissions:
       contents: write
-    runs-on: [self-hosted, macOS, ARM64, testflight]
+    runs-on: [self-hosted, macOS, ARM64, testflight, ephemeral-signing]
+    environment: testflight
     timeout-minutes: 90
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         platform: [macOS]
@@ -31,47 +33,31 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
-          [[ "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before archive"; exit 1; }
           ref="tags/testflight-upload/$PLATFORM/$GITHUB_SHA"
           found=$(gh api "$api/git/matching-refs/$ref" --jq 'length')
           if [[ "$found" == 0 ]]; then
             echo "upload=true" >> "$GITHUB_OUTPUT"
           else
             exported=$(gh api "$api/git/matching-refs/tags/testflight-exported/$PLATFORM/$GITHUB_SHA" --jq 'length')
-            [[ "$exported" == 1 ]] || { echo "::error::Unconfirmed upload. Check Apple before retrying."; exit 1; }
+            [[ "$exported" == 1 ]] || { echo "::error::Unconfirmed upload. Inspect Apple and follow .github/release/README.md before retrying."; exit 1; }
             echo "::notice::Export already succeeded for this revision."
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         if: steps.check.outputs.upload == 'true'
         with:
           persist-credentials: false
-      - name: Reserve this main commit once
-        if: steps.check.outputs.upload == 'true'
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          [[ "$(gh api "$api/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
-          gh api --method POST "$api/git/refs" -f ref="refs/tags/testflight-upload/$PLATFORM/$GITHUB_SHA" -f sha="$GITHUB_SHA" --silent
       - name: Archive and upload internal build
         if: steps.check.outputs.upload == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           PROJECT: PasteClean.xcodeproj
           SCHEME: PasteClean
           BUNDLE_ID: me.gorani.PasteClean
           PLATFORM: ${{ matrix.platform }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
-          CI_KEYCHAIN_PASSWORD: ${{ secrets.CI_KEYCHAIN_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.TF_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TF_ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.TF_ASC_KEY_P8_BASE64 }}
+          CI_KEYCHAIN_PASSWORD: ${{ secrets.TF_CI_KEYCHAIN_PASSWORD }}
         run: bash .github/release/upload.sh
-      - name: Record successful export
-        if: steps.check.outputs.upload == 'true'
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/testflight-exported/$PLATFORM/$GITHUB_SHA" -f sha="$GITHUB_SHA" --silent
