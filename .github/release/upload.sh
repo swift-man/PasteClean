@@ -17,6 +17,7 @@ cleanup() {
   exit "$result"
 }
 trap cleanup EXIT
+printf 'temp_name=%s\n' "${work##*/}" >> "${GITHUB_OUTPUT:?}"
 trap 'exit 1' INT TERM
 key="$work/AuthKey_${ASC_KEY_ID:?}.p8"
 printf '%s' "${ASC_KEY_P8_BASE64:?}" | base64 -D > "$key"
@@ -34,6 +35,10 @@ actual=$(plutil -extract ApplicationProperties.CFBundleIdentifier raw -o - "$wor
 api="repos/$GITHUB_REPOSITORY"
 head=$(GH_TOKEN="$token" gh api "$api/git/ref/heads/main" --jq .object.sha)
 [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before export"; exit 1; }
+# Recheck after archiving before taking the create-only claim.
+ref="tags/testflight-exported/$PLATFORM/$GITHUB_SHA"
+exported=$(GH_TOKEN="$token" gh api "$api/git/matching-refs/$ref" --jq "[.[] | select(.ref == \"refs/$ref\")] | length")
+[[ "$exported" == 0 ]] || { echo "::error::Existing export marker. Inspect TestFlight."; exit 1; }
 GH_TOKEN="$token" gh api --method POST "$api/git/refs" \
   -f ref="refs/tags/testflight-upload/$PLATFORM/$GITHUB_SHA" -f sha="$GITHUB_SHA" --silent
 PATH="/usr/bin:/bin:$PATH" xcodebuild -exportArchive -archivePath "$work/App.xcarchive" \
