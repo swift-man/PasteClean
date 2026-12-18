@@ -7,10 +7,10 @@ unset GH_TOKEN
 [[ "$GITHUB_REF" == refs/heads/main && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || { echo "Invalid release checkout" >&2; exit 1; }
 work=$(mktemp -d "${RUNNER_TEMP:?}/testflight.XXXXXX")
 keychain="$HOME/Library/Keychains/ci-signing.keychain-db"
-unlocked=false
+lock_required=false
 cleanup() {
   local result=$?
-  if "$unlocked"; then
+  if "$lock_required"; then
     security lock-keychain "$keychain" || { echo "::error::Keychain lock failed"; result=1; }
   fi
   rm -rf "$work" || { echo "::error::Temporary file cleanup failed"; result=1; }
@@ -21,8 +21,8 @@ trap 'exit 1' INT TERM
 key="$work/AuthKey_${ASC_KEY_ID:?}.p8"
 printf '%s' "${ASC_KEY_P8_BASE64:?}" | base64 -D > "$key"
 openssl pkey -in "$key" -passin pass: -noout
+lock_required=true
 python3 .github/release/unlock_keychain.py "$keychain"
-unlocked=true
 unset ASC_KEY_P8_BASE64 CI_KEYCHAIN_PASSWORD
 auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID"
       -authenticationKeyIssuerID "${ASC_ISSUER_ID:?}")

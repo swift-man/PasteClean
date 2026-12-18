@@ -36,11 +36,12 @@ jobs:
           head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
           [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before archive"; exit 1; }
           ref="tags/testflight-upload/$PLATFORM/$GITHUB_SHA"
-          found=$(gh api "$api/git/matching-refs/$ref" --jq 'length')
+          found=$(gh api "$api/git/matching-refs/$ref" --jq "[.[] | select(.ref == \"refs/$ref\")] | length")
           if [[ "$found" == 0 ]]; then
             echo "upload=true" >> "$GITHUB_OUTPUT"
           else
-            exported=$(gh api "$api/git/matching-refs/tags/testflight-exported/$PLATFORM/$GITHUB_SHA" --jq 'length')
+            ref="tags/testflight-exported/$PLATFORM/$GITHUB_SHA"
+            exported=$(gh api "$api/git/matching-refs/$ref" --jq "[.[] | select(.ref == \"refs/$ref\")] | length")
             [[ "$exported" == 1 ]] || { echo "::error::Unconfirmed upload. Inspect Apple and follow .github/release/README.md before retrying."; exit 1; }
             echo "::notice::Export already succeeded for this revision."
           fi
@@ -49,6 +50,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Archive and upload internal build
+        id: signing
         if: steps.check.outputs.upload == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,3 +63,7 @@ jobs:
           ASC_KEY_P8_BASE64: ${{ secrets.TF_ASC_KEY_P8_BASE64 }}
           CI_KEYCHAIN_PASSWORD: ${{ secrets.TF_CI_KEYCHAIN_PASSWORD }}
         run: bash .github/release/upload.sh
+      - name: Lock signing keychain after interruption
+        if: always() && steps.signing.outcome != 'skipped' && steps.check.outputs.upload == 'true'
+        shell: bash
+        run: security lock-keychain "$HOME/Library/Keychains/ci-signing.keychain-db"
