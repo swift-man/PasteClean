@@ -52,6 +52,15 @@ class Apple
     end
   end
 
+  def retry_delay(header)
+    return unless header
+    return header.to_i if header.match?(/\A\d+\z/)
+
+    (Time.httpdate(header) - Time.now).ceil
+  rescue ArgumentError
+    nil
+  end
+
   def send_request(path, body)
     uri = URI.join('https://api.appstoreconnect.apple.com/v1/', path)
     raise 'Unexpected Apple URL' unless uri.is_a?(URI::HTTPS) && uri.host == 'api.appstoreconnect.apple.com' && uri.port == 443
@@ -64,13 +73,7 @@ class Apple
     end
     response = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 15, read_timeout: 45) { |http| http.request(req) }
     if response.code == '429' || response.code.start_with?('5')
-      header = response['Retry-After']
-      seconds = if header && header.match?(/\A\d+\z/)
-                  header.to_i
-                elsif header
-                  (Time.httpdate(header) - Time.now).ceil
-                end
-      raise Temporary, seconds
+      raise Temporary, retry_delay(response['Retry-After'])
     end
     raise "Apple #{req.method} #{uri.path} HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
 
@@ -91,6 +94,8 @@ class Apple
 end
 
 class Flight
+  class TerminalBuild < StandardError; end
+
   def initialize(api, bundle, platform)
     @api = api
     apps = api.list('apps', bundleId: bundle)
@@ -114,8 +119,8 @@ class Flight
     raise 'Check build number range' if highest >= 9999
 
     candidates = @builds.select do |build|
-      attrs = build.fetch('attributes')
-      attrs.fetch('processingState') == 'VALID' && attrs.fetch('expired') == false
+      candidate = build.fetch('attributes')
+      candidate.fetch('processingState') == 'VALID' && candidate.fetch('expired') == false
     end
     expiry = accessible_expiry(candidates)
     due = !expiry || expiry <= now + 7 * 86_400
@@ -165,12 +170,12 @@ class Flight
     matches.first
   end
 
-  def assign(number, version)
+  def assign(number, version, attempts: 60)
     raise 'Missing build identity' if number.to_s.empty? || version.to_s.empty?
 
     posted = false
     group = nil
-    60.times do |i|
+    attempts.times do |i|
       sleep 20 unless i.zero?
       matches = @api.list('builds', @filters.merge(version: number, 'preReleaseVersion.version' => version))
       next if matches.empty?
@@ -179,6 +184,9 @@ class Flight
       build = matches.first
       attrs = build.fetch('attributes')
       next if attrs.fetch('processingState') == 'PROCESSING'
+      raise TerminalBuild, 'Rejected by Apple' if %w[FAILED INVALID].include?(attrs['processingState'])
+      raise TerminalBuild, 'Expired on Apple' if attrs['processingState'] == 'VALID' && attrs['expired'] == true
+
       raise 'Invalid or expired build' unless attrs['processingState'] == 'VALID' && attrs['expired'] == false
 
       id = build.fetch('id')

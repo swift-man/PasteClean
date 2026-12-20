@@ -3,7 +3,7 @@
 require_relative 'lifecycle'
 
 class FakeApple
-  attr_accessor :builds, :groups
+  attr_accessor :builds, :groups, :accessible
   attr_reader :posts
 
   def initialize
@@ -17,6 +17,8 @@ class FakeApple
     when 'apps' then [{ 'id' => '42', 'attributes' => { 'bundleId' => 'app' } }]
     when 'builds'
       raise unless filters[:app] == '42' && filters['preReleaseVersion.platform'] == 'MAC_OS'
+      return accessible if filters[:betaGroups] && accessible
+
       if filters.key?(:version)
         raise unless filters[:version] == '8' && filters['preReleaseVersion.version'] == '1.2'
       end
@@ -62,6 +64,9 @@ raise unless flight.plan(now) == { due: true, number: 9 }
 attrs['expirationDate'] = (now + 604_801).iso8601
 raise if flight.plan(now)[:due]
 
+api.accessible = []
+raise unless flight.plan(now)[:due]
+api.accessible = nil
 api.groups.clear
 raise unless flight.plan(now)[:due]
 
@@ -159,4 +164,26 @@ begin
   raise 'Orphaned renewal not detected'
 rescue RuntimeError => e
   raise unless e.message.include?('Unresolved legacy')
+end
+
+raise unless transport.retry_delay('malformed').nil? && transport.retry_delay('4') == 4
+
+%w[INVALID FAILED EXPIRED].each do |state|
+  attrs['processingState'] = state == 'EXPIRED' ? 'VALID' : state
+  attrs['expired'] = state == 'EXPIRED'
+  failed = FakeDeliveries.new('macOS', 'b' * 40, [claim])
+  raise if failed.resume(flight)
+  raise unless failed.writes == [['closed', ['1.2', '8'], sha]]
+  closed = claim.merge('ref' => claim['ref'].sub('tf-claim', 'tf-closed'))
+  restored = FakeDeliveries.new('macOS', sha, [claim, closed])
+  raise unless restored.pending.empty? && !restored.resume(flight)
+end
+attrs['processingState'] = 'PROCESSING'
+attrs['expired'] = false
+pending = FakeDeliveries.new('macOS', sha, [claim])
+begin
+  pending.resume(flight)
+  raise 'Processing should block the next upload'
+rescue RuntimeError => e
+  raise unless e.message.include?('Check Apple') && !pending.writes
 end

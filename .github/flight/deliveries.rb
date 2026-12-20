@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'open3'
+require 'json'
 
 # An immutable claim survives a lost response, a new commit and a different next number.
 class Deliveries
@@ -9,17 +10,20 @@ class Deliveries
     @sha = sha
     @claims = {}
     @linked = {}
+    @closed = {}
     refs.each do |item|
       ref = item.fetch('ref')
-      next unless ref.start_with?("refs/tags/tf-claim/#{platform}/", "refs/tags/tf-linked/#{platform}/")
+      next unless ref.start_with?("refs/tags/tf-closed/#{platform}/") || ref.start_with?("refs/tags/tf-claim/#{platform}/", "refs/tags/tf-linked/#{platform}/")
 
       _, _, stage, _, version, number, extra = ref.split('/')
       validate(version, number)
       target = item.fetch('object')
       raise 'Invalid delivery tag' unless !extra && target['type'] == 'commit' && /\A[a-f0-9]{40}\z/.match?(target['sha'])
 
-      (stage == 'tf-claim' ? @claims : @linked)[[version, number]] = target['sha']
+      { 'tf-claim' => @claims, 'tf-closed' => @closed, 'tf-linked' => @linked }.fetch(stage)[[version, number]] = target['sha']
     end
+    raise 'Conflicting outcomes' unless (@closed.keys & @linked.keys).empty?
+    raise 'Orphaned closure' unless @closed.all? { |key, commit| @claims[key] == commit }
     raise 'Inconsistent delivery tags' unless @linked.all? { |key, commit| @claims[key] == commit }
     raise 'Check overlapping TestFlight claims' if pending.size > 1
   end
@@ -37,7 +41,7 @@ class Deliveries
   end
 
   def pending
-    @claims.keys - @linked.keys
+    @claims.keys - @linked.keys - @closed.keys
   end
 
   def resume(flight)
@@ -45,11 +49,17 @@ class Deliveries
 
     version, number = pending.first
     puts "Resuming internal assignment for #{version} (#{number}); verify Apple before releasing any unresolved claim"
-    finish(flight, number, version)
+    finish(flight, number, version, attempts: 3)
     @claims[[version, number]] == @sha
+  rescue Flight::TerminalBuild => e
+    key = [version, number]
+    mark('closed', key, @claims.fetch(key))
+    @closed[key] = @claims.fetch(key)
+    warn "::warning::Closed #{version} (#{number}): #{e.message}"
+    false
   end
 
-  def finish(flight, number, version)
+  def finish(flight, number, version, attempts: 60)
     validate(version, number)
     key = [version, number]
     raise 'Resolve previous upload first' unless pending.empty? || pending == [key]
@@ -58,7 +68,9 @@ class Deliveries
       mark('claim', key, @sha)
       @claims[key] = @sha
     end
-    flight.assign(number, version)
+    raise 'Delivery already closed' if @closed.key?(key)
+
+    flight.assign(number, version, attempts: attempts)
     return if @linked.key?(key)
 
     mark('linked', key, @claims[key])
