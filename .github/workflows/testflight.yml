@@ -27,6 +27,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: 승인 후 main 확인
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before recovery"; exit 1; }
       - name: TestFlight 만료 확인
         id: flight
         env:
@@ -43,6 +50,7 @@ jobs:
           NUMBER: ${{ steps.flight.outputs.number }}
           DUE: ${{ steps.flight.outputs.due }}
           RECOVERED: ${{ steps.flight.outputs.recovered }}
+          # 경로 필터가 없어 모든 새 커밋을 대상으로 하며 legacy.rb가 이미 배포한 커밋을 제외합니다.
           CHANGED: 'true'
           PLATFORM: ${{ matrix.platform }}
         shell: bash
@@ -84,6 +92,7 @@ jobs:
           rm -rf -- "${RUNNER_TEMP:?}/$TEMP_NAME"
       - name: 내부 그룹 배정 및 확인
         id: assign
+        # 이전 실행의 미완료 배정은 서명 전에 plan에서 복구합니다.
         if: success() && steps.signing.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
