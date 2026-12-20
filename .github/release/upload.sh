@@ -33,20 +33,14 @@ xcodebuild -project "$PROJECT" -scheme "$SCHEME" -configuration Release \
 actual=$(plutil -extract ApplicationProperties.CFBundleIdentifier raw -o - "$work/App.xcarchive/Info.plist")
 [[ "$actual" == "$BUNDLE_ID" ]] || { echo "::error::Unexpected bundle ID"; exit 1; }
 info="$work/App.xcarchive/Info.plist"
-[[ "$(plutil -extract ApplicationProperties.CFBundleVersion raw -o - "$info")" == "$BUILD_NUMBER" ]] || exit 1
+[[ "$(plutil -extract ApplicationProperties.CFBundleVersion raw -o - "$info")" == "$BUILD_NUMBER" ]] || { echo "::error::Invalid archived build number or version"; exit 1; }
 version=$(plutil -extract ApplicationProperties.CFBundleShortVersionString raw -o - "$info")
-[[ "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || exit 1
+[[ "$version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || { echo "::error::Invalid archived build number or version"; exit 1; }
 echo "version=$version" >> "$GITHUB_OUTPUT"
 api="repos/$GITHUB_REPOSITORY"
 head=$(GH_TOKEN="$token" gh api "$api/git/ref/heads/main" --jq .object.sha)
 [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before export"; exit 1; }
-# Recheck after archiving before taking the create-only claim.
-ref="tags/testflight-exported/$PLATFORM/${RECEIPT:?}"
-exported=$(GH_TOKEN="$token" gh api "$api/git/matching-refs/$ref" --jq "[.[] | select(.ref == \"refs/$ref\")] | length")
-[[ "$exported" == 0 ]] || { echo "::error::Existing export marker. Inspect TestFlight."; exit 1; }
 GH_TOKEN="$token" gh api --method POST "$api/git/refs" \
-  -f ref="refs/tags/testflight-upload/$PLATFORM/${RECEIPT:?}" -f sha="$GITHUB_SHA" --silent
+  -f ref="refs/tags/tf-claim/$PLATFORM/$version/$BUILD_NUMBER" -f sha="$GITHUB_SHA" --silent
 PATH="/usr/bin:/bin:$PATH" xcodebuild -exportArchive -archivePath "$work/App.xcarchive" \
   -exportPath "$work/export" -exportOptionsPlist .github/release/ExportOptions.plist "${auth[@]}"
-GH_TOKEN="$token" gh api --method POST "$api/git/refs" \
-  -f ref="refs/tags/testflight-exported/$PLATFORM/${RECEIPT:?}" -f sha="$GITHUB_SHA" --silent

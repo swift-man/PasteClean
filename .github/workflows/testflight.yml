@@ -30,6 +30,7 @@ jobs:
       - name: TestFlight 만료 확인
         id: flight
         env:
+          GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
           ASC_KEY_ID: ${{ secrets.TF_ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.TF_ASC_ISSUER_ID }}
@@ -38,44 +39,27 @@ jobs:
       - name: Check this main revision
         id: check
         env:
-          DUE: ${{ steps.flight.outputs.due }}
-          NUMBER: ${{ steps.flight.outputs.number }}
           GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ steps.flight.outputs.number }}
+          DUE: ${{ steps.flight.outputs.due }}
+          RECOVERED: ${{ steps.flight.outputs.recovered }}
+          CHANGED: 'true'
           PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           set -euo pipefail
-          receipt="$GITHUB_SHA"
+          [[ "$NUMBER" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "::error::Invalid build number"; exit 1; }
           api="repos/$GITHUB_REPOSITORY"
           head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
           [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before archive"; exit 1; }
-          # Recovery can leave either tag behind. Never infer completion from a prefix.
-          tag_state() {
-            local ref="tags/testflight-$1/$PLATFORM/$receipt"
-            gh api "$api/git/matching-refs/$ref" --jq "
-              [.[] | select(.ref == \"refs/$ref\")] |
-              if length == 0 then \"absent\"
-              elif length == 1 and .[0].object.type == \"commit\" and .[0].object.sha == \"$GITHUB_SHA\" then \"present\"
-              else \"invalid\" end"
-          }
-          if [[ "$DUE" == true && "$(tag_state upload)" == present && "$(tag_state exported)" == present ]]; then
-            receipt="$GITHUB_SHA-renew-$NUMBER"
-          fi
-          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
-          claimed=$(tag_state upload)
-          exported=$(tag_state exported)
-          case "$claimed/$exported" in
-            absent/absent) echo "upload=true" >> "$GITHUB_OUTPUT" ;;
-            present/present) echo "::notice::Export already succeeded for this revision." ;;
-            *) echo "::error::Inconsistent tags ($claimed/$exported). Inspect Apple and .github/release/README.md before recovery."; exit 1 ;;
-          esac
+          gh api --paginate "$api/git/matching-refs/tags/testflight-" --jq '.[] | @json' |
+            /usr/bin/ruby .github/flight/legacy.rb
       - name: Archive and upload internal build
         id: signing
         if: steps.check.outputs.upload == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_NUMBER: ${{ steps.flight.outputs.number }}
-          RECEIPT: ${{ steps.check.outputs.receipt }}
           PROJECT: PasteClean.xcodeproj
           SCHEME: PasteClean
           BUNDLE_ID: me.gorani.PasteClean
@@ -102,6 +86,7 @@ jobs:
         id: assign
         if: success() && steps.signing.outcome == 'success'
         env:
+          GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
           NUMBER: ${{ steps.flight.outputs.number }}
           VERSION: ${{ steps.signing.outputs.version }}

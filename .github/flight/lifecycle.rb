@@ -5,6 +5,7 @@ require 'json'
 require 'net/http'
 require 'openssl'
 require 'time'
+require_relative 'deliveries'
 
 class Apple
   def initialize
@@ -26,7 +27,32 @@ class Apple
     "#{input}.#{encode(raw)}"
   end
 
+  class Temporary < StandardError
+    attr_reader :delay
+
+    def initialize(delay)
+      @delay = delay
+      super('Temporary App Store Connect failure')
+    end
+  end
+
   def request(path, body = nil)
+    retries = 0
+    begin
+      send_request(path, body)
+    rescue Temporary, Net::OpenTimeout, Net::ReadTimeout, Errno::ECONNRESET, EOFError => e
+      raise if body || retries >= 3
+
+      delay = e.is_a?(Temporary) && e.delay
+      raise if delay && delay > 60
+
+      sleep [2**retries, delay || 0].max
+      retries += 1
+      retry
+    end
+  end
+
+  def send_request(path, body)
     uri = URI.join('https://api.appstoreconnect.apple.com/v1/', path)
     raise 'Unexpected Apple URL' unless uri.is_a?(URI::HTTPS) && uri.host == 'api.appstoreconnect.apple.com' && uri.port == 443
 
@@ -37,6 +63,15 @@ class Apple
       req.body = JSON.generate(data: body)
     end
     response = Net::HTTP.start(uri.host, 443, use_ssl: true, open_timeout: 15, read_timeout: 45) { |http| http.request(req) }
+    if response.code == '429' || response.code.start_with?('5')
+      header = response['Retry-After']
+      seconds = if header && header.match?(/\A\d+\z/)
+                  header.to_i
+                elsif header
+                  (Time.httpdate(header) - Time.now).ceil
+                end
+      raise Temporary, seconds
+    end
     raise "Apple #{req.method} #{uri.path} HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
 
     response.body.to_s.empty? ? {} : JSON.parse(response.body)
@@ -66,8 +101,8 @@ class Flight
   end
 
   def plan(now = Time.now.utc)
-    builds = @api.list('builds', @filters)
-    attrs = builds.map { |b| b.fetch('attributes') }
+    @builds = @api.list('builds', @filters)
+    attrs = @builds.map { |b| b.fetch('attributes') }
     raise 'Wait for Apple processing' if attrs.any? { |a| a.fetch('processingState') == 'PROCESSING' }
 
     highest = attrs.map do |a|
@@ -78,11 +113,33 @@ class Flight
     end.max || 0
     raise 'Check build number range' if highest >= 9999
 
-    live = attrs.select { |a| a.fetch('processingState') == 'VALID' && a.fetch('expired') == false }
-    expiry = live.map { |a| Time.iso8601(a.fetch('expirationDate')) }.max
+    candidates = @builds.select do |build|
+      attrs = build.fetch('attributes')
+      attrs.fetch('processingState') == 'VALID' && attrs.fetch('expired') == false
+    end
+    expiry = accessible_expiry(candidates)
     due = !expiry || expiry <= now + 7 * 86_400
     puts "TestFlight expiry #{expiry || 'none'}, renewal #{due}"
     { due: due, number: highest + 1 }
+  end
+
+  def accessible_expiry(candidates)
+    return if candidates.empty?
+
+    matches = groups
+    raise 'Ambiguous internal group' if matches.size > 1
+    return if matches.empty?
+
+    group = matches.first
+    unless group.dig('attributes', 'hasAccessToAllBuilds')
+      ids = @api.list('builds', @filters.merge(betaGroups: group.fetch('id'))).map { |build| build.fetch('id') }
+      candidates = candidates.select { |build| ids.include?(build.fetch('id')) }
+    end
+    candidates.sort_by { |b| Time.iso8601(b.fetch('attributes').fetch('expirationDate')) }.reverse_each do |build|
+      state = @api.request("builds/#{build.fetch('id')}/buildBetaDetail").fetch('data').fetch('attributes').fetch('internalBuildState')
+      return Time.iso8601(build['attributes']['expirationDate']) if %w[READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(state)
+    end
+    nil
   end
 
   def groups(extra = {})
@@ -97,11 +154,15 @@ class Flight
       @api.request('betaGroups', type: 'betaGroups', attributes: {
                      name: '고라니', isInternalGroup: true, hasAccessToAllBuilds: false
                    }, relationships: { app: { data: { type: 'apps', id: @app } } })
-      matches = groups
+      5.times do |attempt|
+        sleep 2 unless attempt.zero?
+        matches = groups
+        break unless matches.empty?
+      end
     end
     raise 'Check internal group' unless matches.size == 1
 
-    matches.first.fetch('id')
+    matches.first
   end
 
   def assign(number, version)
@@ -126,11 +187,13 @@ class Flight
       raise "Internal testing unavailable: #{state}" unless %w[READY_FOR_BETA_TESTING IN_BETA_TESTING].include?(state)
 
       group ||= internal_group
-      linked = groups(builds: id).any? { |item| item.fetch('id') == group }
+      group_id = group.fetch('id')
+      linked = group.dig('attributes', 'hasAccessToAllBuilds') ||
+               groups(builds: id).any? { |item| item.fetch('id') == group_id }
       return puts("Internal group verified for #{version} (#{number})") if linked
       next if posted
 
-      @api.request("betaGroups/#{group}/relationships/builds", [{ type: 'builds', id: id }])
+      @api.request("betaGroups/#{group_id}/relationships/builds", [{ type: 'builds', id: id }])
       posted = true
     end
     raise 'Check Apple processing and group assignment before retrying'
@@ -142,13 +205,16 @@ if $PROGRAM_NAME == __FILE__
   abort 'main only' unless ENV['GITHUB_REF'] == 'refs/heads/main'
   target = { "macOS" => "MAC_OS" }.fetch(platform)
   flight = Flight.new(Apple.new, 'me.gorani.PasteClean', target)
+  deliveries = Deliveries.load(platform)
   case command
   when 'plan'
+    recovered = deliveries.resume(flight)
     File.open(ENV.fetch('GITHUB_OUTPUT'), 'a') do |file|
+      file.puts "recovered=#{recovered || deliveries.already_delivered?}"
       flight.plan.each { |key, value| file.puts "#{key}=#{value}" }
     end
   when 'assign'
-    flight.assign(number, version)
+    deliveries.finish(flight, number, version)
   else
     abort 'Expected plan or assign'
   end

@@ -1,0 +1,19 @@
+name: TestFlight tests
+on:
+  pull_request:
+    paths:
+      - .github/flight/**
+      - .github/release/**
+      - .github/workflows/testflight.yml
+      - .github/workflows/flight-tests.yml
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: ruby .github/flight/test_lifecycle.rb
+      - run: bash -n .github/release/upload.sh
