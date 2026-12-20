@@ -24,26 +24,44 @@ jobs:
       matrix:
         platform: [macOS]
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: TestFlight 만료 확인
+        id: flight
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ASC_KEY_ID: ${{ secrets.TF_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TF_ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.TF_ASC_KEY_P8_BASE64 }}
+        run: /usr/bin/ruby .github/flight/lifecycle.rb plan "$PLATFORM"
       - name: Check this main revision
         id: check
         env:
+          DUE: ${{ steps.flight.outputs.due }}
+          NUMBER: ${{ steps.flight.outputs.number }}
           GH_TOKEN: ${{ github.token }}
           PLATFORM: ${{ matrix.platform }}
         shell: bash
         run: |
           set -euo pipefail
+          receipt="$GITHUB_SHA"
           api="repos/$GITHUB_REPOSITORY"
           head=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
           [[ "$head" == "$GITHUB_SHA" ]] || { echo "::error::main moved before archive"; exit 1; }
           # Recovery can leave either tag behind. Never infer completion from a prefix.
           tag_state() {
-            local ref="tags/testflight-$1/$PLATFORM/$GITHUB_SHA"
+            local ref="tags/testflight-$1/$PLATFORM/$receipt"
             gh api "$api/git/matching-refs/$ref" --jq "
               [.[] | select(.ref == \"refs/$ref\")] |
               if length == 0 then \"absent\"
               elif length == 1 and .[0].object.type == \"commit\" and .[0].object.sha == \"$GITHUB_SHA\" then \"present\"
               else \"invalid\" end"
           }
+          if [[ "$DUE" == true && "$(tag_state upload)" == present && "$(tag_state exported)" == present ]]; then
+            receipt="$GITHUB_SHA-renew-$NUMBER"
+          fi
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
           claimed=$(tag_state upload)
           exported=$(tag_state exported)
           case "$claimed/$exported" in
@@ -51,15 +69,13 @@ jobs:
             present/present) echo "::notice::Export already succeeded for this revision." ;;
             *) echo "::error::Inconsistent tags ($claimed/$exported). Inspect Apple and .github/release/README.md before recovery."; exit 1 ;;
           esac
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: steps.check.outputs.upload == 'true'
-        with:
-          persist-credentials: false
       - name: Archive and upload internal build
         id: signing
         if: steps.check.outputs.upload == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ steps.flight.outputs.number }}
+          RECEIPT: ${{ steps.check.outputs.receipt }}
           PROJECT: PasteClean.xcodeproj
           SCHEME: PasteClean
           BUNDLE_ID: me.gorani.PasteClean
@@ -82,3 +98,14 @@ jobs:
           set -euo pipefail
           [[ "$TEMP_NAME" =~ ^testflight\.[a-zA-Z0-9]{6}$ ]] || exit 1
           rm -rf -- "${RUNNER_TEMP:?}/$TEMP_NAME"
+      - name: 내부 그룹 배정 및 확인
+        id: assign
+        if: success() && steps.signing.outcome == 'success'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          NUMBER: ${{ steps.flight.outputs.number }}
+          VERSION: ${{ steps.signing.outputs.version }}
+          ASC_KEY_ID: ${{ secrets.TF_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TF_ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.TF_ASC_KEY_P8_BASE64 }}
+        run: /usr/bin/ruby .github/flight/lifecycle.rb assign "$PLATFORM" "$NUMBER" "$VERSION"
