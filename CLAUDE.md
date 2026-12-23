@@ -1,5 +1,7 @@
 # CLAUDE.md
 
+@AGENTS.md
+
 This file provides repository-specific guidance to Claude Code when working with PasteClean.
 
 ## 먼저 읽을 것
